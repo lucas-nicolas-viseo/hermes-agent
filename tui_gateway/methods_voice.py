@@ -478,10 +478,13 @@ def _frame_fields(frame: dict) -> dict:
     return {"sample_rate": frame.get("sample_rate", 16000), "frame_length": frame.get("frame_length", 1280)}
 
 
-def _wake_probe(cfg: dict, params: dict, surface: str) -> tuple[str, dict]:
+def _wake_probe(cfg: dict, params: dict, surface: str, *, probe_audio: bool = True) -> tuple[str, dict]:
     """``(capture_mode, requirements)``; capture stamped so the probe matches what would arm.
     Desktop (gui) prefers client capture (Mac mic → wake.feed PCM); CLI/TUI stay local."""
     from tools.wake_word import check_wake_word_requirements, resolve_capture_mode
+    if not probe_audio:
+        reqs = check_wake_word_requirements(cfg, probe_audio=False)
+        return reqs["capture"], reqs
     prefer_client = surface in ("gui", "desktop") or bool(params.get("client_capture"))
     capture_mode = resolve_capture_mode(cfg, prefer_client=prefer_client)
     return capture_mode, check_wake_word_requirements({**cfg, "capture": capture_mode})
@@ -566,6 +569,11 @@ def _(rid, params: dict) -> dict:
     except Exception as e:
         return _err(rid, 5026, f"wake module unavailable: {e}")
     cfg = load_wake_word_config()
+    # Passive auto-arm is not consent to initialize PortAudio. Explicit gestures
+    # still validate requirements before persisting enabled=true below.
+    requested = {**cfg, "enabled": bool(cfg.get("enabled") or params.get("persist"))}
+    if not wake_surface_enabled(surface, requested):
+        return refused("disabled" if not requested["enabled"] else "disabled_for_surface")
     capture_mode, reqs = _wake_probe(cfg, params, surface)
     # Requirements first: a gesture on an un-armable setup must refuse WITHOUT flipping
     # wake_word.enabled — else config says on while nothing can arm.
@@ -650,14 +658,16 @@ def _(rid, params: dict) -> dict:
     try:
         from tools.wake_word import (
             audio_is_silent, detector_frame_info, get_input_device_status, is_listening,
-            load_wake_word_config, owns_listener, silent_audio_hint)
+            load_wake_word_config, owns_listener, silent_audio_hint, wake_surface_enabled)
         cfg = load_wake_word_config()
-        probe_capture, reqs = _wake_probe(cfg, params, str(params.get("surface") or "").strip().lower())
+        surface = str(params.get("surface") or "").strip().lower()
+        probe_audio = wake_surface_enabled(surface or str(cfg.get("surface") or "auto"), cfg)
+        probe_capture, reqs = _wake_probe(cfg, params, surface, probe_audio=probe_audio)
         owner, owner_surface = _wake_owner_snapshot()
         owned_by_caller = owns_listener(_caller_transport())
         listening = owned_by_caller and is_listening()
         silent = listening and audio_is_silent()
-        input_device = get_input_device_status(cfg)
+        input_device = get_input_device_status(cfg, probe_audio=probe_audio)
         hint = reqs.get("hint", "")
         if input_device.get("error") and not hint:
             hint = f"Wake-word input device could not be resolved: {input_device['error']}"

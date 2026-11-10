@@ -354,8 +354,9 @@ def _tts_ready() -> bool:
 
 
 def check_wake_word_requirements(cfg: Optional[dict[str, Any]] = None, *,
-                                 supported: Callable[[str], bool] | None = None) -> dict[str, Any]:
-    """Report whether wake-word detection can run, with a remediation hint."""
+                                 supported: Callable[[str], bool] | None = None,
+                                 probe_audio: bool = True) -> dict[str, Any]:
+    """Report readiness; passive status defers native audio validation until arming."""
     cfg = cfg if cfg is not None else load_wake_word_config()
     import pm
     from pm.install import lazy_installs_allowed
@@ -379,7 +380,7 @@ def check_wake_word_requirements(cfg: Optional[dict[str, Any]] = None, *,
     # ``pm.ensure_import()`` and the stream-open surfaces any real audio
     # problem. Gating ``available`` on the probe here made the lazy-install
     # path unreachable (the probe always failed before ensure() could run).
-    audio_ok = _audio_available() if deps_ok else False
+    audio_ok = _audio_available() if deps_ok and probe_audio else False
     key_ok = True
     # The full wake loop is wake → record → STT → agent → TTS. Arming without
     # either end configured gives a mic that hears you and then does nothing
@@ -399,7 +400,7 @@ def check_wake_word_requirements(cfg: Optional[dict[str, Any]] = None, *,
         hint = "Set PORCUPINE_ACCESS_KEY (free key at https://console.picovoice.ai)."
     elif not deps_ok and not lazy_ok:
         hint = install_hint(feature)
-    elif deps_ok and not audio_ok and resolve_capture_mode(cfg) == "local":
+    elif probe_audio and deps_ok and not audio_ok and resolve_capture_mode(cfg) == "local":
         hint = "Microphone capture needs sounddevice + numpy and a working audio device."
     elif not stt_ok or not tts_ok:
         missing = " and ".join(
@@ -408,10 +409,12 @@ def check_wake_word_requirements(cfg: Optional[dict[str, Any]] = None, *,
         hint = (f"Wake word needs {missing} configured — run `hermes tools` "
                 f"(Voice section) or see the voice-mode docs.")
 
-    capture_mode = resolve_capture_mode(cfg)
+    capture_mode = resolve_capture_mode(cfg) if probe_audio else str(_get(cfg, "capture"))
 
+    # Passive status keeps the enable control available without claiming the
+    # device was validated; wake.start performs the full probe before enabling.
     # Client capture needs deps (engine) but not a server-side PortAudio device.
-    if capture_mode == "client":
+    if not probe_audio or capture_mode == "client":
         mic_ok = deps_ok or lazy_ok
     else:
         mic_ok = (deps_ok and audio_ok) or (not deps_ok and lazy_ok)
@@ -423,7 +426,7 @@ def check_wake_word_requirements(cfg: Optional[dict[str, Any]] = None, *,
     return {
         "available": platform_ok and key_ok and stt_ok and tts_ok and mic_ok, "provider": provider,
         "deps_available": deps_ok, "audio_available": audio_ok,
-        "local_input_available": _local_input_device_ready() if deps_ok else False,
+        "local_input_available": _local_input_device_ready() if deps_ok and probe_audio else False,
         "capture": capture_mode, "access_key_set": key_ok, "stt_available": stt_ok, "tts_available": tts_ok,
         "phrase": wake_phrase(cfg), "hint": hint,
     }
@@ -907,11 +910,12 @@ def audio_is_silent() -> bool:
     return (det := _current_detector()) is not None and det.audio_silent
 
 
-def get_input_device_status(cfg: Optional[dict[str, Any]] = None) -> dict[str, Any]:
-    """Return configured/active PortAudio input diagnostics for status UIs."""
+def get_input_device_status(cfg: Optional[dict[str, Any]] = None, *, probe_audio: bool = True) -> dict[str, Any]:
+    """Return active diagnostics, or just the selector when native probing is deferred."""
     if (det := _current_detector()) is not None:
         return dict(det.input_device_details)
-    return _describe_input_device(_input_device(cfg if cfg is not None else load_wake_word_config()))
+    selector = _input_device(cfg if cfg is not None else load_wake_word_config())
+    return _describe_input_device(selector) if probe_audio else {"selector": selector}
 
 
 def get_last_match() -> Optional[tuple[str, str]]:
